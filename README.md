@@ -43,6 +43,20 @@ npx wrangler deploy
 - 绑定自定义域名 `webpanel.huhobot.dpdns.org` 后，链接会自动使用该域名；也可以设置环境变量 `BASE_URL` 固定生成链接的根地址（需以 `/` 结尾）。
 - 想改 Worker 名字就改 `name`；部署后把域名指向该 Worker 即可。
 
+## Cloudflare Workers Builds（Git 自动部署）
+
+仓库：`https://github.com/Shabby-666/huhobot-webpanel`（私有仓库，主分支 `main`）
+
+在 Cloudflare 控制台 → 该 Worker → Settings → Build 里连接这个仓库，建议这样填：
+
+- Root directory：`/`（留空）
+- Build command：`npm run build`（仓库里的脚本会执行 `npm install`，保证 `yaml` 依赖可用）
+- Deploy command：`npx wrangler deploy`
+- 生产分支：`main`
+
+Worker 名字必须和 `wrangler.toml` 里的 `name = "huhobot-webpanel"` 一致。
+`wrangler.toml` 里写的是已有的 KV 命名空间 ID，Git 部署会直接复用现有会话数据，不会丢。
+
 本地验证（不上传）：
 
 ```powershell

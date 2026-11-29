@@ -5,6 +5,7 @@
   "type": "module",
   "description": "HuHoBot config.yml WebPanel running on Cloudflare Workers",
   "scripts": {
+    "build": "npm install --no-audit --no-fund",
     "dev": "wrangler dev",
     "preview": "node --import ./tests/register.mjs scripts/preview.mjs",
     "deploy": "wrangler deploy",
