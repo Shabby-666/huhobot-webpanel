@@ -45,7 +45,7 @@ npx wrangler deploy
 
 ## Cloudflare Workers Builds（Git 自动部署）
 
-仓库：`https://github.com/Shabby-666/huhobot-webpanel`（私有仓库，主分支 `main`）
+仓库：`https://github.com/Shabby-666/huhobot-webpanel`（公开仓库，主分支 `main`）
 
 在 Cloudflare 控制台 → 该 Worker → Settings → Build 里连接这个仓库，建议这样填：
 
