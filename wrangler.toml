@@ -1,0 +1,24 @@
+# HuHoBot WebPanel · Cloudflare Worker
+# 部署：npm install && npx wrangler deploy
+# 本地调试：npm install && npx wrangler dev
+
+name = "huhobot-webpanel"
+main = "src/index.js"
+compatibility_date = "2026-11-29"
+
+# 用 KV 存储配置文件（账号未开通 R2 时的部署方案）。
+# 命名空间已创建，直接写 id，避免首次部署时自动配置绑定报错。
+[[kv_namespaces]]
+binding = "CONFIGS"
+id = "9df4dc5096614a45a0552d48cadfda42"
+
+# 把 UI 文件作为纯文本导入 Worker（不依赖 Workers Assets）。
+[[rules]]
+type = "Text"
+globs = ["src/ui/*.html"]
+# 让默认的 **/*.html Text 规则继续生效，避免同类型规则互相覆盖
+fallthrough = true
+
+[vars]
+# 可选：生成面板链接时使用的固定域名；留空则使用请求自带的 origin。
+# BASE_URL = "https://webpanel.huhobot.dpdns.org/"

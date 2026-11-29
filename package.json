@@ -1,0 +1,19 @@
+{
+  "name": "huhobot-webpanel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "HuHoBot config.yml WebPanel running on Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "preview": "node --import ./tests/register.mjs scripts/preview.mjs",
+    "deploy": "wrangler deploy",
+    "test": "node --import ./tests/register.mjs --test tests/*.test.js"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "wrangler": "^4.40.0"
+  }
+}

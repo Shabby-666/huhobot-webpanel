@@ -1,0 +1,949 @@
+"use strict";
+
+/* ============================================================
+   HuHoBot WebPanel · Cloudflare Workers 版前端
+   原生 JS · 无第三方依赖 · 表单与 WebUiSchema.kt 对应
+   ============================================================ */
+
+const TOKEN_RE = /^[a-z0-9]{10}$/;
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const state = {
+  token: "",
+  schema: [],
+  sectionMap: new Map(),
+  values: {},
+  active: null,
+  dirty: false,
+  saving: false,
+  command: "",
+  expiresAt: 0,
+};
+
+/* ───────────────────────── 通用工具 ───────────────────────── */
+
+function h(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function icon(id, className = "icon") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", "#" + id);
+  svg.appendChild(use);
+  return svg;
+}
+
+function button(className, label, iconId) {
+  const btn = h("button", className);
+  btn.type = "button";
+  if (iconId) btn.appendChild(icon(iconId));
+  if (label) btn.appendChild(h("span", null, label));
+  return btn;
+}
+
+function getPath(obj, path) {
+  if (obj == null) return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, path)) return obj[path];
+  let cur = obj;
+  for (const part of path.split(".")) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function safeNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function escapeAttr(value) {
+  return String(value).replace(/["\\]/g, "\\$&");
+}
+
+let toastTimer = null;
+function toast(message, type = "info", ms = 2800) {
+  const el = $("#toast");
+  if (!el) return;
+  $("#toast-text").textContent = message;
+  el.className = "toast show " + (type === "success" ? "success" : type === "error" ? "error" : "");
+  el.querySelector(".icon use").setAttribute("href", type === "success" ? "#i-check" : type === "error" ? "#i-alert" : "#i-info");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), ms);
+}
+
+async function copyText(text) {
+  const value = String(text == null ? "" : text);
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch (_) {
+    const area = h("textarea");
+    area.value = value;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand("copy"); } catch (_) { /* ignore */ }
+    area.remove();
+  }
+  toast("已复制", "success", 1600);
+}
+
+async function request(path, options = {}) {
+  const { method = "GET", body } = options;
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (_) {
+    throw new Error("无法连接到 WebPanel 服务");
+  }
+  const text = await response.text();
+  let data = {};
+  if (text) {
+    try { data = JSON.parse(text); } catch (_) { data = {}; }
+  }
+  if (!response.ok) throw new Error(data.error || ("请求失败（" + response.status + "）"));
+  return data;
+}
+
+/* ───────────────────────── 导航元信息 ───────────────────────── */
+
+const SECTION_ICONS = {
+  bot: "i-bot",
+  server: "i-server",
+  "chat-format": "i-chat",
+  "player-events": "i-bell",
+  "server-notify": "i-bell",
+  markdown: "i-file",
+  motd: "i-globe",
+  whitelist: "i-list",
+  "filter-regex": "i-filter",
+  admin: "i-crown",
+  features: "i-sliders",
+  audit: "i-shield",
+  agent: "i-spark",
+  commands: "i-terminal",
+  "custom-commands": "i-code",
+  binding: "i-link",
+  "command-blacklist": "i-ban",
+  "update-check": "i-refresh",
+  "placeholder-api": "i-code",
+  "online-list": "i-grid",
+  inventory: "i-file",
+  "chat-ai": "i-spark",
+  tts: "i-file",
+  search: "i-globe",
+  network: "i-sliders",
+  "join-approve": "i-shield",
+  webpanel: "i-globe",
+  "daily-report": "i-bell",
+};
+
+const NAV_GROUPS = [
+  ["机器人", ["bot", "server", "webpanel"]],
+  ["群内体验", ["chat-format", "player-events", "server-notify", "motd", "markdown",
+    "online-list", "inventory", "daily-report"]],
+  ["安全与权限", ["admin", "binding", "whitelist", "filter-regex", "command-blacklist", "audit", "join-approve"]],
+  ["AI 与指令", ["agent", "chat-ai", "tts", "search", "commands", "custom-commands"]],
+  ["系统与扩展", ["features", "update-check", "placeholder-api", "network"]],
+];
+
+const GENERAL_TITLES = {
+  bot: "连接凭据",
+  server: "基础设置",
+  "chat-format": "转发模板",
+  motd: "查询设置",
+  markdown: "模板文件",
+  whitelist: "命令模板",
+  admin: "管理员判定",
+  features: "功能开关",
+  audit: "审核接口",
+  agent: "模型接口",
+  commands: "面板设置",
+  "custom-commands": "命令列表",
+  binding: "绑定策略",
+  "command-blacklist": "禁止列表",
+  "filter-regex": "过滤规则",
+  "update-check": "更新检查",
+  "placeholder-api": "占位符",
+  "server-notify": "通知总开关",
+  "online-list": "图片与皮肤",
+  inventory: "背景设置",
+  "chat-ai": "模型接口",
+  tts: "语音接口",
+  search: "搜索服务",
+  network: "代理与运行",
+  "join-approve": "审批开关",
+  webpanel: "在线面板",
+  "daily-report": "推送设置",
+};
+
+const GROUP_TITLES = {
+  join: "进服通知", quit: "退服通知", death: "死亡播报",
+  shutdown: "关机通知", restart: "重启通知", crash: "意外关闭",
+  context: "上下文与压缩",
+};
+
+const OPTION_LABELS = {
+  "admin.mode": { both: "两者皆可", qq: "仅 QQ 群身份", config: "仅配置文件" },
+  "agent.command-mode": { manual: "手动审批", auto: "自动执行" },
+  "agent.think-visibility": { log: "仅写日志", group: "仅发 QQ 群", both: "两边都发" },
+  "command-sender": { Hybrid: "Hybrid（混合）", Console: "Console（控制台）" },
+};
+
+/* ───────────────────────── 页面切换 ───────────────────────── */
+
+function showView(name) {
+  for (const view of ["upload", "result", "main"]) {
+    $("#" + view + "-view").classList.toggle("hidden", view !== name);
+  }
+}
+
+function readHash() {
+  try { return decodeURIComponent(location.hash.replace(/^#\/?/, "")); } catch (_) { return ""; }
+}
+
+function writeHash(key) {
+  const next = key ? "#" + key : location.pathname + location.search;
+  if (location.hash !== next) history.replaceState(null, "", next);
+}
+
+/* ───────────────────────── 上传 ───────────────────────── */
+
+function setFileLabel(file) {
+  const label = $("#file-name");
+  const zone = $("#drop-zone");
+  if (!file) {
+    label.textContent = "点击选择，或把文件拖到这里";
+    zone.classList.remove("has-file");
+    return;
+  }
+  label.textContent = file.name + "（" + Math.ceil(file.size / 1024) + " KB）";
+  zone.classList.add("has-file");
+}
+
+function bindUpload() {
+  const input = $("#config-file");
+  const zone = $("#drop-zone");
+  zone.addEventListener("click", () => input.click());
+  zone.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); input.click(); }
+  });
+  input.addEventListener("change", () => {
+    const file = input.files && input.files[0];
+    setFileLabel(file);
+    if (file) {
+      file.text().then((text) => { $("#config-paste").value = text; }).catch(() => {});
+    }
+  });
+  zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("drag-over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drag-over"));
+  zone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    zone.classList.remove("drag-over");
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    if (!file) return;
+    setFileLabel(file);
+    file.text().then((text) => { $("#config-paste").value = text; }).catch(() => {});
+  });
+
+  $("#upload-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const errorEl = $("#upload-error");
+    errorEl.classList.add("hidden");
+    const content = $("#config-paste").value;
+    if (!content.trim()) {
+      errorEl.textContent = "请选择 config.yml 文件或粘贴 YAML 内容。";
+      errorEl.classList.remove("hidden");
+      return;
+    }
+    const btn = $("#upload-btn");
+    btn.classList.add("is-busy");
+    btn.disabled = true;
+    try {
+      const file = input.files && input.files[0];
+      const data = await request("/api/upload", {
+        method: "POST",
+        body: { content, filename: file ? file.name : "config.yml" },
+      });
+      showResult(data);
+    } catch (error) {
+      errorEl.textContent = error.message;
+      errorEl.classList.remove("hidden");
+    } finally {
+      btn.classList.remove("is-busy");
+      btn.disabled = false;
+    }
+  });
+
+  $("#back-to-upload").addEventListener("click", () => showView("upload"));
+  $("#copy-url").addEventListener("click", () => copyText($("#result-url").value));
+  $("#open-panel").addEventListener("click", (event) => {
+    event.preventDefault();
+    const url = $("#result-url").value;
+    if (url) window.open(url, "_blank", "noopener");
+  });
+}
+
+function showResult(data) {
+  $("#result-url").value = data.url;
+  $("#result-command-inline").textContent = data.command;
+  $("#open-panel").href = data.url;
+  showView("result");
+}
+
+/* ───────────────────────── 配置表单 ───────────────────────── */
+
+function fieldGroupKey(section, field) {
+  if (section.key === "commands") return "general";
+  let rest = field.path;
+  const prefix = section.key + ".";
+  if (rest.startsWith(prefix)) rest = rest.slice(prefix.length);
+  if (!rest.includes(".")) return "general";
+  return rest.split(".")[0];
+}
+
+function groupFields(section) {
+  const map = new Map();
+  for (const field of section.fields || []) {
+    const key = fieldGroupKey(section, field);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(field);
+  }
+  return Array.from(map, ([key, fields]) => ({
+    key,
+    title: key === "general" ? (GENERAL_TITLES[section.key] || "基本设置") : (GROUP_TITLES[key] || key),
+    fields,
+  }));
+}
+
+function renderSettingsCard(group) {
+  const card = h("section", "settings-card");
+  const head = h("div", "card-head");
+  const title = h("h2");
+  title.appendChild(icon("i-sliders"));
+  title.appendChild(h("span", null, group.title));
+  head.appendChild(title);
+  head.appendChild(h("span", "card-note", group.fields.length + " 项设置"));
+  card.appendChild(head);
+  for (const field of group.fields) card.appendChild(renderFieldRow(field));
+  return card;
+}
+
+function renderFieldRow(field) {
+  const isControl = field.type === "boolean";
+  const isBlock = ["textarea", "list", "command-map", "object-list", "boolean-map"].includes(field.type);
+  const row = h("div", "setting-row" + (isControl ? " is-control" : "") + (isBlock ? " is-block" : ""));
+  row.dataset.fieldPath = field.path;
+
+  const copy = h("div", "setting-copy");
+  const id = "field-" + String(field.path).replace(/[^a-zA-Z0-9_-]/g, "-");
+  const label = h(isBlock ? "div" : "label", "setting-label", field.label);
+  if (!isBlock) label.htmlFor = id;
+  copy.appendChild(label);
+  if (field.description) copy.appendChild(h("p", "setting-desc", field.description));
+
+  const control = h("div", "setting-control");
+  control.appendChild(buildControl(field, getPath(state.values, field.path), id));
+  row.appendChild(copy);
+  row.appendChild(control);
+  return row;
+}
+
+function buildControl(field, value, id) {
+  switch (field.type) {
+    case "text":
+    case "password":
+    case "number":
+    case "textarea":
+      return buildTextControl(field, value, id);
+    case "boolean":
+      return buildSwitch({ id, path: field.path, checked: !!value, label: field.label });
+    case "select":
+      return buildSelectControl(field, value, id);
+    case "list":
+      return buildListControl(field, value);
+    case "boolean-map":
+      return buildBooleanMapControl(field, value);
+    case "command-map":
+      return buildCommandMapControl(field, value);
+    case "object-list":
+      return buildObjectListControl(field, value);
+    default:
+      return buildTextControl({ ...field, type: "text" }, value, id);
+  }
+}
+
+function buildTextControl(field, value, id) {
+  if (field.type === "password") {
+    const wrap = h("div", "input-wrap");
+    wrap.appendChild(icon("i-key", "icon input-icon"));
+    const input = h("input", "input has-icon");
+    input.type = "password";
+    input.id = id;
+    input.dataset.path = field.path;
+    input.dataset.type = "password";
+    input.autocomplete = "off";
+    if (field.placeholder) input.placeholder = field.placeholder;
+    if (value != null) input.value = value;
+    const action = h("button", "icon-btn input-action");
+    action.type = "button";
+    action.setAttribute("aria-label", "显示密码");
+    action.setAttribute("aria-pressed", "false");
+    action.appendChild(icon("i-eye"));
+    action.addEventListener("click", () => {
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      action.setAttribute("aria-pressed", String(show));
+      action.querySelector("use").setAttribute("href", show ? "#i-eye-off" : "#i-eye");
+    });
+    wrap.appendChild(input);
+    wrap.appendChild(action);
+    return wrap;
+  }
+
+  const multiline = field.type === "textarea";
+  const input = h(multiline ? "textarea" : "input", "input");
+  if (!multiline) {
+    input.type = field.type === "number" ? "number" : "text";
+    if (field.type === "number") input.inputMode = "numeric";
+  } else {
+    input.rows = 3;
+  }
+  input.id = id;
+  input.dataset.path = field.path;
+  input.dataset.type = field.type;
+  if (field.placeholder) input.placeholder = field.placeholder;
+  if (value != null) input.value = value;
+  return input;
+}
+
+function buildSwitch({ id, path, checked, label, name }) {
+  const wrap = h("label", "switch");
+  const input = h("input");
+  input.type = "checkbox";
+  input.checked = !!checked;
+  if (id) input.id = id;
+  if (path) input.dataset.path = path;
+  input.dataset.type = "boolean";
+  if (name) input.dataset.name = name;
+  input.setAttribute("aria-label", label || "开关");
+  wrap.appendChild(input);
+  wrap.appendChild(h("span", "switch-track"));
+  return wrap;
+}
+
+function buildSelectControl(field, value, id) {
+  const wrap = h("div", "select-wrap");
+  const select = h("select", "input");
+  select.id = id;
+  select.dataset.path = field.path;
+  select.dataset.type = "select";
+  const labels = OPTION_LABELS[field.path] || {};
+  for (const optionValue of field.options || []) {
+    const option = h("option", null, labels[optionValue] || optionValue);
+    option.value = optionValue;
+    if (String(value) === String(optionValue)) option.selected = true;
+    select.appendChild(option);
+  }
+  wrap.appendChild(select);
+  return wrap;
+}
+
+function buildListControl(field, value) {
+  const items = Array.isArray(value) ? value.map(String) : [];
+  const container = h("div", "tag-editor");
+  container.dataset.path = field.path;
+  container.dataset.type = "list";
+
+  const addRow = h("div", "tag-add");
+  const input = h("input", "input");
+  input.dataset.transient = "1";
+  input.placeholder = field.placeholder || "输入后回车添加";
+  const addBtn = button("btn btn-ghost btn-sm", "添加", "i-plus");
+  addRow.appendChild(input);
+  addRow.appendChild(addBtn);
+  container.appendChild(addRow);
+
+  function renderTags() {
+    $$(".tag, .tag-empty", container).forEach((node) => node.remove());
+    if (!items.length) container.insertBefore(h("span", "tag-empty", "尚未添加"), addRow);
+    items.forEach((item, index) => {
+      const tag = h("span", "tag");
+      tag.title = "点击复制：" + item;
+      const label = h("span", "tag-label", item);
+      label.dataset.value = item;
+      label.addEventListener("click", () => copyText(item));
+      const remove = h("button", "tag-remove", "×");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "移除 " + item);
+      remove.addEventListener("click", () => { items.splice(index, 1); markDirty(true); renderTags(); });
+      tag.appendChild(label);
+      tag.appendChild(remove);
+      container.insertBefore(tag, addRow);
+    });
+  }
+
+  function addItem() {
+    const next = input.value.trim();
+    if (!next) return;
+    if (!items.includes(next)) { items.push(next); markDirty(true); renderTags(); }
+    else toast("该条目已存在", "info", 1600);
+    input.value = "";
+    input.focus();
+  }
+
+  addBtn.addEventListener("click", addItem);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); addItem(); }
+  });
+  renderTags();
+  return container;
+}
+
+function buildBooleanMapControl(field, value) {
+  const container = h("div", "boolean-list");
+  container.dataset.path = field.path;
+  container.dataset.type = "boolean-map";
+  const entries = Object.entries(value || {});
+  if (!entries.length) {
+    container.appendChild(h("div", "tag-empty", "暂无开关项，保存后自动生成。"));
+    return container;
+  }
+  for (const [name, enabled] of entries) {
+    const item = h("div", "boolean-item");
+    item.appendChild(h("span", null, name));
+    item.appendChild(buildSwitch({ checked: !!enabled, name, label: name + " 开关" }));
+    container.appendChild(item);
+  }
+  return container;
+}
+
+function buildCommandMapControl(field, value) {
+  const container = h("div", "command-map");
+  container.dataset.path = field.path;
+  container.dataset.type = "command-map";
+  const entries = Object.entries(value || {}).sort(([a], [b]) => a.localeCompare(b, "zh-CN"));
+
+  const toolbar = h("div", "cmd-toolbar");
+  const search = h("div", "cmd-search");
+  search.appendChild(icon("i-search"));
+  const searchInput = h("input", "input");
+  searchInput.type = "search";
+  searchInput.placeholder = "搜索命令…";
+  searchInput.dataset.transient = "1";
+  searchInput.setAttribute("aria-label", "搜索命令");
+  search.appendChild(searchInput);
+  const count = h("span", "cmd-count", entries.length + " 条命令");
+  toolbar.appendChild(search);
+  toolbar.appendChild(count);
+  container.appendChild(toolbar);
+
+  const table = h("div", "cmd-table");
+  const head = h("div", "cmd-head");
+  for (const label of ["命令", "启用", "面板", "优先级"]) head.appendChild(h("span", null, label));
+  table.appendChild(head);
+  const rowsBox = h("div", "cmd-rows");
+  const rows = [];
+  for (const [name, settings] of entries) {
+    const row = h("div", "cmd-row");
+    row.dataset.name = name;
+    const nameEl = h("span", "cmd-name");
+    nameEl.appendChild(h("span", null, name));
+    if (name === "agent") nameEl.appendChild(h("span", "cmd-kind", "AI"));
+    row.appendChild(nameEl);
+    row.appendChild(buildCommandSwitch(name, "enable", "启用", !!settings.enable));
+    row.appendChild(buildCommandSwitch(name, "pushMenu", "显示在面板", !!settings.pushMenu));
+    const priority = h("input", "input");
+    priority.type = "number";
+    priority.min = "0";
+    priority.max = "999";
+    priority.step = "1";
+    priority.dataset.setting = "priority";
+    priority.value = safeNumber(settings.priority, 100);
+    priority.setAttribute("aria-label", name + " 优先级");
+    row.appendChild(priority);
+    rows.push(row);
+    rowsBox.appendChild(row);
+  }
+  table.appendChild(rowsBox);
+  const empty = h("div", "cmd-empty", "没有匹配的命令");
+  empty.hidden = true;
+  table.appendChild(empty);
+  container.appendChild(table);
+
+  searchInput.addEventListener("input", () => {
+    const keyword = searchInput.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of rows) {
+      const match = !keyword || row.dataset.name.toLowerCase().includes(keyword);
+      row.hidden = !match;
+      if (match) visible += 1;
+    }
+    empty.hidden = !(keyword && visible === 0);
+    count.textContent = keyword ? visible + " / " + rows.length + " 条" : rows.length + " 条命令";
+  });
+  return container;
+}
+
+function buildCommandSwitch(name, setting, label, checked) {
+  const wrap = h("label", "switch");
+  const input = h("input");
+  input.type = "checkbox";
+  input.dataset.setting = setting;
+  input.checked = !!checked;
+  input.setAttribute("aria-label", name + " " + label);
+  wrap.appendChild(input);
+  wrap.appendChild(h("span", "switch-track"));
+  return wrap;
+}
+
+function buildObjectListControl(field, value) {
+  const container = h("div", "object-list");
+  container.dataset.path = field.path;
+  container.dataset.type = "object-list";
+  const rows = Array.isArray(value) ? value.map((row) => ({ ...row })) : [];
+
+  const addWrap = h("div", "object-add");
+  addWrap.appendChild(button("btn btn-ghost btn-sm", "添加一行", "i-plus"));
+  container.appendChild(addWrap);
+
+  function renderRows() {
+    $$(".object-row", container).forEach((node) => node.remove());
+    rows.forEach((row, index) => {
+      const box = h("div", "object-row");
+      const fieldsBox = h("div", "object-fields");
+      for (const sub of field.fields || []) {
+        const col = h("div", "object-field");
+        col.appendChild(h("span", "row-label", sub.label));
+        if (sub.type === "boolean") {
+          const raw = row[sub.path];
+          col.appendChild(buildSwitch({
+            checked: raw == null ? true : raw === true || String(raw) === "true",
+            label: sub.label,
+            name: sub.path,
+          }));
+          col.querySelector("input").dataset.subpath = sub.path;
+        } else if (sub.type === "select") {
+          const select = h("select", "input");
+          select.dataset.subpath = sub.path;
+          for (const optionValue of sub.options || []) {
+            const option = h("option", null, optionValue);
+            option.value = optionValue;
+            if (String(row[sub.path] ?? "") === String(optionValue)) option.selected = true;
+            select.appendChild(option);
+          }
+          col.appendChild(select);
+        } else {
+          const input = h("input", "input");
+          input.type = sub.type === "number" ? "number" : "text";
+          input.dataset.subpath = sub.path;
+          if (sub.type === "list") {
+            input.dataset.subtype = "list";
+            input.value = Array.isArray(row[sub.path]) ? row[sub.path].join(", ") : (row[sub.path] ?? "");
+          } else {
+            input.value = row[sub.path] ?? "";
+          }
+          if (sub.type === "number") input.inputMode = "numeric";
+          col.appendChild(input);
+        }
+        fieldsBox.appendChild(col);
+      }
+      box.appendChild(fieldsBox);
+      const actions = h("div", "object-actions");
+      const remove = button("btn btn-danger-ghost btn-sm", "删除", "i-trash");
+      remove.addEventListener("click", () => { rows.splice(index, 1); markDirty(true); renderRows(); });
+      actions.appendChild(remove);
+      box.appendChild(actions);
+      container.insertBefore(box, addWrap);
+    });
+  }
+
+  addWrap.querySelector("button").addEventListener("click", () => { rows.push({}); markDirty(true); renderRows(); });
+  renderRows();
+  return container;
+}
+
+/* ───────────────────────── 渲染分节 / 导航 ───────────────────────── */
+
+function renderAllSections() {
+  const form = $("#config-form");
+  form.replaceChildren();
+  for (const section of state.schema) {
+    const block = h("div", "section-block hidden");
+    block.dataset.section = section.key;
+    for (const group of groupFields(section)) block.appendChild(renderSettingsCard(group));
+    form.appendChild(block);
+  }
+  form.addEventListener("input", () => markDirty(true));
+  form.addEventListener("change", () => markDirty(true));
+}
+
+function renderNav() {
+  const nav = $("#sidebar-nav");
+  nav.replaceChildren();
+  const covered = new Set();
+  for (const [label, keys] of NAV_GROUPS) {
+    const available = keys.filter((key) => state.sectionMap.has(key));
+    if (!available.length) continue;
+    const group = h("div", "nav-group");
+    group.appendChild(h("div", "nav-group-label", label));
+    for (const key of available) {
+      covered.add(key);
+      group.appendChild(buildNavItem(key));
+    }
+    nav.appendChild(group);
+  }
+  const rest = state.schema.map((section) => section.key).filter((key) => !covered.has(key));
+  if (rest.length) {
+    const group = h("div", "nav-group");
+    group.appendChild(h("div", "nav-group-label", "其他"));
+    for (const key of rest) group.appendChild(buildNavItem(key));
+    nav.appendChild(group);
+  }
+}
+
+function buildNavItem(key) {
+  const section = state.sectionMap.get(key);
+  const btn = h("button", "nav-item");
+  btn.type = "button";
+  btn.dataset.key = key;
+  btn.appendChild(icon(SECTION_ICONS[key] || "i-file"));
+  btn.appendChild(h("span", "nav-label", section.title || key));
+  btn.title = section.title || key;
+  btn.addEventListener("click", () => activate(key));
+  return btn;
+}
+
+function activate(key) {
+  const section = state.sectionMap.get(key);
+  if (!section) return;
+  state.active = key;
+  $$(".section-block").forEach((block) => block.classList.toggle("hidden", block.dataset.section !== key));
+  $$(".nav-item").forEach((item) => {
+    const active = item.dataset.key === key;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page"); else item.removeAttribute("aria-current");
+  });
+  $("#crumb").textContent = section.title || key;
+  $("#page-eyebrow").textContent = navGroupOf(key);
+  $("#config-section-title").textContent = section.title || "配置";
+  $("#config-section-desc").textContent = section.description || "";
+  document.title = "HuHoBot · " + (section.title || "WebPanel");
+  $("#content").scrollTop = 0;
+  writeHash(key);
+  closeSidebar();
+}
+
+function navGroupOf(key) {
+  for (const [label, keys] of NAV_GROUPS) if (keys.includes(key)) return label;
+  return "其他";
+}
+
+function openSidebar() {
+  $("#main-view").classList.add("nav-open");
+  $("#sidebar-scrim").hidden = false;
+  document.body.classList.add("no-scroll");
+}
+
+function closeSidebar() {
+  $("#main-view").classList.remove("nav-open");
+  $("#sidebar-scrim").hidden = true;
+  document.body.classList.remove("no-scroll");
+}
+
+function markDirty(value) {
+  state.dirty = !!value;
+  $("#dirty-chip").classList.toggle("hidden", !state.dirty);
+  $("#fab-save").classList.toggle("hidden", !state.dirty);
+}
+
+/** 会话剩余时间：5 分钟没有任何访问就会失效。 */
+function updateExpiry() {
+  const el = $("#expiry-count");
+  if (!el || !state.token) return;
+  if (!state.expiresAt) { el.textContent = ""; return; }
+  const left = state.expiresAt - Date.now();
+  if (left <= 0) {
+    el.textContent = "链接已过期，请重新上传";
+    el.classList.add("expired");
+    $("#save-btn").disabled = true;
+    return;
+  }
+  const total = Math.floor(left / 1000);
+  const mm = String(Math.floor(total / 60)).padStart(2, "0");
+  const ss = String(total % 60).padStart(2, "0");
+  el.textContent = "会话剩余 " + mm + ":" + ss + "（无访问自动失效）";
+  el.classList.remove("expired");
+}
+
+/* ───────────────────────── 收集与保存 ───────────────────────── */
+
+function collectChanges() {
+  const changes = {};
+  for (const section of state.schema) {
+    const block = $('.section-block[data-section="' + CSS.escape(section.key) + '"]');
+    if (!block) continue;
+    for (const field of section.fields || []) {
+      const selector = '[data-path="' + escapeAttr(field.path) + '"]';
+      for (const node of block.querySelectorAll(selector)) {
+        switch (node.dataset.type) {
+          case "text":
+          case "password":
+          case "select":
+          case "textarea":
+          case undefined:
+            if (node.type === "checkbox") break;
+            changes[field.path] = node.value;
+            break;
+          case "number":
+            changes[field.path] = Number(node.value || 0);
+            break;
+          case "boolean":
+            changes[field.path] = node.checked;
+            break;
+          case "list": {
+            const items = [];
+            node.querySelectorAll(".tag > .tag-label").forEach((label) => {
+              if (label.dataset.value !== undefined) items.push(label.dataset.value);
+            });
+            changes[field.path] = items;
+            break;
+          }
+          case "boolean-map":
+            node.querySelectorAll("input[type=checkbox]").forEach((checkbox) => {
+              changes[field.path + "." + checkbox.dataset.name] = checkbox.checked;
+            });
+            break;
+          case "command-map":
+            node.querySelectorAll(".cmd-row[data-name]").forEach((row) => {
+              const prefix = field.path + "." + row.dataset.name + ".";
+              changes[prefix + "enable"] = row.querySelector('[data-setting="enable"]').checked;
+              changes[prefix + "pushMenu"] = row.querySelector('[data-setting="pushMenu"]').checked;
+              const priority = Number(row.querySelector('[data-setting="priority"]').value);
+              changes[prefix + "priority"] = Math.min(999, Math.max(0, Number.isFinite(priority) ? priority : 100));
+            });
+            break;
+          case "object-list": {
+            const rows = [];
+            node.querySelectorAll(".object-row").forEach((rowEl) => {
+              const obj = {};
+              rowEl.querySelectorAll("[data-subpath]").forEach((input) => {
+                const key = input.dataset.subpath;
+                if (input.type === "checkbox") obj[key] = input.checked;
+                else if (input.dataset.subtype === "list") {
+                  obj[key] = String(input.value || "").split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
+                } else if (input.type === "number") obj[key] = Number(input.value || 0);
+                else obj[key] = input.value;
+              });
+              rows.push(obj);
+            });
+            changes[field.path] = rows;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return changes;
+}
+
+async function saveConfig() {
+  if (state.saving || !state.token) return;
+  const changes = collectChanges();
+  if (!Object.keys(changes).length) { toast("当前页面没有可保存的修改", "info"); return; }
+  state.saving = true;
+  $("#save-btn").classList.add("is-busy");
+  $("#fab-save").classList.add("is-busy");
+  try {
+    const data = await request("/api/panel/" + state.token, { method: "POST", body: { changes } });
+    state.values = data.values || state.values;
+    state.command = data.command || ("hb config " + state.token);
+    if (data.expiresAt) state.expiresAt = data.expiresAt;
+    updateExpiry();
+    markDirty(false);
+    $("#saved-chip").classList.remove("hidden");
+    $("#apply-command").textContent = state.command;
+    $("#apply-banner").classList.remove("hidden");
+    $("#saved-command").textContent = state.command;
+    $("#saved-dialog").showModal();
+    toast("已保存 " + data.applied + " 项修改", "success");
+  } catch (error) {
+    toast("保存失败：" + error.message, "error", 5000);
+  } finally {
+    state.saving = false;
+    $("#save-btn").classList.remove("is-busy");
+    $("#fab-save").classList.remove("is-busy");
+  }
+}
+
+/* ───────────────────────── 面板加载 ───────────────────────── */
+
+async function loadPanel() {
+  const data = await request("/api/panel/" + state.token);
+  state.schema = Array.isArray(data.schema) ? data.schema : [];
+  state.sectionMap = new Map(state.schema.map((section) => [section.key, section]));
+  state.values = data.values || {};
+  state.expiresAt = Number(data.expiresAt) || 0;
+  updateExpiry();
+  setInterval(updateExpiry, 1000);
+  $("#sidebar-token").textContent = "面板 ID " + state.token;
+  renderNav();
+  renderAllSections();
+  const first = readHash() || state.schema[0]?.key;
+  activate(state.sectionMap.has(first) ? first : state.schema[0]?.key);
+  if (window.location.hash) $("#saved-chip").classList.add("hidden");
+}
+
+/* ───────────────────────── 初始化 ───────────────────────── */
+
+function bindPanel() {
+  $("#save-btn").addEventListener("click", saveConfig);
+  $("#fab-save").addEventListener("click", saveConfig);
+  $("#menu-btn").addEventListener("click", openSidebar);
+  $("#sidebar-close").addEventListener("click", closeSidebar);
+  $("#sidebar-scrim").addEventListener("click", closeSidebar);
+  $("#new-panel-btn").addEventListener("click", () => { location.href = "/"; });
+  $("#apply-copy").addEventListener("click", () => copyText($("#apply-command").textContent));
+  $("#saved-copy").addEventListener("click", () => copyText($("#saved-command").textContent));
+  $("#saved-close-btn").addEventListener("click", () => $("#saved-dialog").close());
+  $("#saved-ok-btn").addEventListener("click", () => $("#saved-dialog").close());
+  window.addEventListener("hashchange", () => {
+    const key = readHash();
+    if (state.sectionMap.has(key) && key !== state.active) activate(key);
+  });
+}
+
+async function boot() {
+  bindUpload();
+  bindPanel();
+  const match = /^\/([a-z0-9]{10})\/?$/.exec(location.pathname);
+  if (match && TOKEN_RE.test(match[1])) {
+    state.token = match[1];
+    showView("main");
+    try {
+      await loadPanel();
+    } catch (error) {
+      toast("加载面板失败：" + error.message, "error", 6000);
+      $("#config-form").replaceChildren(h("div", "empty-panel", error.message));
+    }
+  } else {
+    showView("upload");
+  }
+}
+
+boot();
